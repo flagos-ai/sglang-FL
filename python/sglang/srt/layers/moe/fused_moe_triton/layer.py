@@ -1,6 +1,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
 
 import logging
+import os
 from enum import Enum
 from typing import List, Optional, Tuple
 
@@ -48,7 +49,9 @@ from sglang.srt.layers.moe.topk import (
     TopKConfig,
     TopKOutput,
     TopKOutputChecker,
+    select_experts,
 )
+from sglang.srt.layers.moe.fused_moe_fl.flops import FLOps
 from sglang.srt.layers.moe.utils import RoutingMethodType
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -62,6 +65,7 @@ from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEM
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_weight
 from sglang.srt.server_args import get_global_server_args
+from sglang.srt.layers.utils.oot_selector import is_oot_enabled_for
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -961,6 +965,27 @@ class FusedMoE(torch.nn.Module):
             )
 
     def forward(self, hidden_states: torch.Tensor, topk_output: TopKOutput):
+        oot_enabled = is_oot_enabled_for("fused_moe")
+        has_forward_oot = hasattr(self.quant_method, "forward_oot")
+        topk_is_standard = TopKOutputChecker.format_is_standard(topk_output)
+        topk_is_bypassed = TopKOutputChecker.format_is_bypassed(topk_output)
+
+        if get_bool_env_var("SGLANG_OOT_DISPATCH_DEBUG"):
+            logger.info(
+                "[SGLANG_OOT] fused_moe forward gate enabled=%s has_forward_oot=%s standard=%s bypassed=%s quant_method=%s topk_format=%s raw_enabled=%s raw_whitelist=%s raw_blacklist=%s",
+                oot_enabled,
+                has_forward_oot,
+                topk_is_standard,
+                topk_is_bypassed,
+                type(self.quant_method).__name__ if self.quant_method is not None else None,
+                type(topk_output).__name__,
+                os.getenv("SGLANG_OOT_ENABLED"),
+                os.getenv("SGLANG_OOT_WHITELIST"),
+                os.getenv("SGLANG_OOT_BLACKLIST"),
+            )
+
+        if oot_enabled and has_forward_oot and (topk_is_standard or topk_is_bypassed):
+            return self.forward_oot(hidden_states, topk_output)
         if is_in_piecewise_cuda_graph():
             if not TopKOutputChecker.format_is_standard(topk_output):
                 # Make sure there is torch lib op registration for the whole moe layer
@@ -975,6 +1000,104 @@ class FusedMoE(torch.nn.Module):
                 )
         else:
             return self.forward_impl(hidden_states, topk_output)
+
+    def forward_oot(self, hidden_states: torch.Tensor, topk_output: TopKOutput):
+        origin_hidden_states_dim = hidden_states.shape[-1]
+        assert self.quant_method is not None
+
+        if get_bool_env_var("SGLANG_OOT_DISPATCH_DEBUG"):
+            logger.info(
+                "[SGLANG_OOT] fused_moe forward_oot layer_id=%s hidden_shape=%s topk_format=%s",
+                getattr(self, "layer_id", "unknown"),
+                tuple(hidden_states.shape),
+                type(topk_output).__name__,
+            )
+
+        if TopKOutputChecker.format_is_bypassed(topk_output):
+            topk_output = self._normalize_bypassed_topk_output(hidden_states, topk_output)
+
+        dispatch_output = self.dispatcher.dispatch(
+            hidden_states=hidden_states, topk_output=topk_output
+        )
+        combine_input = self.quant_method.forward_oot(
+            layer=self,
+            dispatch_output=dispatch_output,
+        )
+
+        with use_symmetric_memory(
+            get_tp_group(), disabled=not is_allocation_symmetric()
+        ):
+            final_hidden_states = self.dispatcher.combine(combine_input=combine_input)
+            final_hidden_states = final_hidden_states[
+                ..., :origin_hidden_states_dim
+            ].contiguous()
+
+        if self.reduce_results and (self.moe_tp_size > 1 or self.moe_ep_size > 1):
+            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+
+        return final_hidden_states
+
+    def _normalize_bypassed_topk_output(
+        self,
+        hidden_states: torch.Tensor,
+        topk_output: BypassedTopKOutput,
+    ) -> StandardTopKOutput:
+        topk_config = topk_output.topk_config
+        num_routed_topk = topk_config.top_k - topk_config.num_fused_shared_experts
+        can_use_flops_topk = (
+            not topk_config.use_grouped_topk
+            and not topk_config.torch_native
+            and topk_config.custom_routing_function is None
+            and topk_config.correction_bias is None
+            and topk_config.scoring_func == "softmax"
+            and topk_output.num_token_non_padded is None
+            and topk_output.expert_location_dispatch_info is None
+            and not topk_config.apply_routed_scaling_factor_on_output
+        )
+
+        if can_use_flops_topk:
+            router_logits = topk_output.router_logits
+            topk_weights = torch.empty(
+                router_logits.shape[0],
+                num_routed_topk,
+                dtype=torch.float32,
+                device=router_logits.device,
+            )
+            topk_ids = torch.empty(
+                router_logits.shape[0],
+                num_routed_topk,
+                dtype=torch.int32,
+                device=router_logits.device,
+            )
+            token_expert_indices = torch.empty(
+                router_logits.shape[0],
+                num_routed_topk,
+                dtype=torch.int32,
+                device=router_logits.device,
+            )
+            FLOps.topk_softmax(
+                topk_weights=topk_weights,
+                topk_indices=topk_ids,
+                token_expert_indices=token_expert_indices,
+                gating_output=router_logits,
+                renormalize=topk_config.renormalize,
+            )
+            return StandardTopKOutput(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids.to(dtype=torch.int64),
+                router_logits=router_logits,
+            )
+
+        normalized = select_experts(
+            hidden_states=hidden_states,
+            layer_id=self.layer_id,
+            router_logits=topk_output.router_logits,
+            topk_config=topk_output.topk_config,
+            num_token_non_padded=topk_output.num_token_non_padded,
+            expert_location_dispatch_info=topk_output.expert_location_dispatch_info,
+        )
+        assert TopKOutputChecker.format_is_standard(normalized)
+        return normalized
 
     def forward_impl(self, hidden_states: torch.Tensor, topk_output: TopKOutput):
         origin_hidden_states_dim = hidden_states.shape[-1]
