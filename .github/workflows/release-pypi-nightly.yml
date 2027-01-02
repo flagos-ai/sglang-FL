@@ -19,6 +19,8 @@ on:
         required: false
         default: '129'
         type: string
+permissions:
+  contents: write
 
 concurrency:
   group: release-pypi-nightly-${{ github.ref }}

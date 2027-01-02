@@ -7,6 +7,8 @@ on:
         description: 'PR number to build wheel for (works with both internal and fork PRs)'
         required: true
         type: string
+permissions:
+  contents: write
 
 concurrency:
   group: build-pr-wheel-${{ github.event.inputs.pr_number }}
